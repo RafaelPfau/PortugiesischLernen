@@ -5,6 +5,7 @@ const KEY = 'pt-app-v2';
 function h(t, a = {}, ...c) {
   const e = document.createElement(t);
   for (const k in a) {
+    if (a[k] == null || a[k] === false) continue;
     if (k === 'class') e.className = a[k];
     else if (k.startsWith('on')) e.addEventListener(k.slice(2), a[k]);
     else e.setAttribute(k, a[k]);
@@ -16,6 +17,7 @@ function h(t, a = {}, ...c) {
 let st = {};
 try { st = JSON.parse(localStorage.getItem(KEY) || '{}'); } catch (e) {}
 st.p = st.p || {};
+st.ans = st.ans || {};
 st.set = Object.assign({ lek: '', mode: 'karte', dir: 'de', neu: 15, mute: false }, st.set);
 const save = () => { try { localStorage.setItem(KEY, JSON.stringify(st)); } catch (e) {} };
 
@@ -49,24 +51,38 @@ function toast(m) {
 }
 
 /* ---------- Sprache ---------- */
+const TTS = 'speechSynthesis' in window;
+let voices = [], keep = [], hinted = false;
+const loadVoices = () => { if (TTS) voices = speechSynthesis.getVoices(); };
+loadVoices(); if (TTS) speechSynthesis.onvoiceschanged = loadVoices;
 const spText = t => t.replace(/\(.*?\)/g, '').replace(/…/g, '').replace(/\s*\/\s*/g, ', ');
 function utter(t, pitch = 1) {
   const u = new SpeechSynthesisUtterance(spText(t));
-  u.lang = 'pt-PT'; u.rate = 0.9; u.pitch = pitch;
-  const vs = speechSynthesis.getVoices();
-  const v = vs.find(x => x.lang.replace('_', '-') === 'pt-PT') || vs.find(x => x.lang.startsWith('pt'));
+  u.lang = 'pt-PT'; u.rate = 0.9; u.pitch = pitch; u.volume = 1;
+  const v = voices.find(x => x.lang.replace('_', '-') === 'pt-PT') || voices.find(x => x.lang.toLowerCase().startsWith('pt'));
   if (v) u.voice = v;
+  u.onend = u.onerror = () => { keep = keep.filter(x => x !== u); };
+  keep.push(u);                                  // iOS verwirft sonst manchmal Utterances (Garbage Collection)
   return u;
 }
-function say(t, pitch) {
-  if (st.set.mute || !('speechSynthesis' in window)) return;
-  speechSynthesis.cancel(); speechSynthesis.speak(utter(t, pitch));
+function speakAll(list) {
+  if (!TTS) { toast('Dieser Browser kann nicht vorlesen.'); return; }
+  loadVoices();
+  if (voices.length && !voices.some(v => v.lang.toLowerCase().startsWith('pt')) && !hinted) {
+    hinted = true; toast('Keine portugiesische Stimme gefunden: iPhone-Einstellungen → Bedienungshilfen → Gesprochene Inhalte → Stimmen');
+  }
+  const go = () => { speechSynthesis.resume(); list.forEach(u => speechSynthesis.speak(u)); };
+  if (speechSynthesis.speaking || speechSynthesis.pending) { speechSynthesis.cancel(); setTimeout(go, 60); } else go();
 }
-function sayList(arr) {
-  if (st.set.mute || !('speechSynthesis' in window)) return;
-  speechSynthesis.cancel(); arr.forEach(([t, p]) => speechSynthesis.speak(utter(t, p)));
-}
-const stopSay = () => { if ('speechSynthesis' in window) speechSynthesis.cancel(); };
+const say = (t, pitch) => { if (!st.set.mute) speakAll([utter(t, pitch)]); };
+const sayList = arr => { if (!st.set.mute) speakAll(arr.map(([t, p]) => utter(t, p))); };
+const stopSay = () => { if (TTS) speechSynthesis.cancel(); };
+// iOS: Sprachausgabe erst nach einer ersten Berührung freischalten
+addEventListener('pointerdown', function unlock() {
+  removeEventListener('pointerdown', unlock);
+  if (!TTS) return;
+  const u = new SpeechSynthesisUtterance(' '); u.volume = 0; speechSynthesis.speak(u);
+}, { once: true });
 
 /* ---------- Text-Helfer ---------- */
 const norm = s => s.toLowerCase().normalize('NFC').replace(/\(.*?\)/g, '').replace(/[….!?¿,;:]/g, '').replace(/\s+/g, ' ').trim();
@@ -93,7 +109,8 @@ const seg = (opts, val, fn, sc) => h('div', { class: 'seg' + (sc ? ' sc' : '') }
 
 /* ---------- Zustand ---------- */
 let view = 'ueben', q = [], sess = '', shown = false, res = null, typed = '';
-let bi = 0, bg = null;
+let bi = 0, bg = null, curId = '', kb = null;
+const scoreShown = {}, aufOpen = {};
 let vq = '', vg = '', vsel = null, vt = 0, vhide = false, vrev = {}, vinfo = false;
 
 const pool = () => cards.filter(c => !st.set.lek || c.l == st.set.lek);
@@ -193,6 +210,7 @@ function ueben() {
 
 /* ---------- Kasten ---------- */
 function kasten() {
+  if (kb !== null) return fachListe();
   const r = h('div'), p = pool(), now = Date.now();
   r.append(lekSelect());
   const dueN = p.filter(isDue).length, newN = p.filter(isNew).length;
@@ -215,7 +233,7 @@ function kasten() {
   if (later) r.append(h('div', { class: 'sub', style: 'margin-top:6px' }, 'Später: ' + later + ' Karten'));
 
   r.append(h('h3', { class: 'h3' }, 'Dein Karteikasten'));
-  r.append(h('div', { class: 'sub' }, 'Richtig: Karte rutscht ein Fach weiter. Falsch: zurück in Fach 1. Tippe ein Fach an, um es zu üben.'));
+  r.append(h('div', { class: 'sub' }, 'Richtig: Karte rutscht ein Fach weiter. Falsch: zurück in Fach 1. Tippe ein Fach an, um die Karten darin zu sehen.'));
   const mk = (b, name, sub) => {
     const cs = b === -1 ? p.filter(isNew) : p.filter(c => boxOf(c) === b);
     const due = b === -1 ? 0 : cs.filter(isDue).length;
@@ -223,7 +241,7 @@ function kasten() {
     const info = !cs.length ? 'leer' : b === -1 ? cs.length + ' noch nicht gelernt'
       : (due ? due + ' fällig' : 'nichts fällig') + (nxt ? ' · nächste ' + when(nxt) : '');
     return h('button', { class: 'fach', style: '--fc:' + (b === -1 ? '#8a94b8' : FCOL[b]), disabled: cs.length ? null : '',
-      onclick: () => { build({ box: b }); view = 'ueben'; render(); } },
+      onclick: () => { kb = b; render(); $('#app').scrollTop = 0; } },
       h('div', { class: 'ft' }, h('span', {}, name), h('span', {}, cs.length)),
       h('div', { class: 'fs' }, sub + ' · ' + info),
       h('div', { class: 'bar' }, h('i', { style: 'width:' + (p.length ? cs.length / p.length * 100 : 0) + '%' })));
@@ -244,6 +262,22 @@ function kasten() {
   r.append(h('button', { class: 'link', onclick: () => {
     if (confirm('Gesamten Lernstand zurücksetzen?')) { st.p = {}; save(); build(); render(); }
   } }, 'Lernstand zurücksetzen'));
+  return r;
+}
+
+function fachListe() {
+  const b = kb, p = pool(), r = h('div');
+  const cs = (b === -1 ? p.filter(isNew) : p.filter(c => boxOf(c) === b))
+    .sort((x, y) => b === -1 ? x.l - y.l : st.p[x.id].d - st.p[y.id].d);
+  r.append(h('button', { class: 'back', onclick: () => { kb = null; render(); } }, '← Karteikasten'));
+  r.append(h('h2', { class: 'v' }, b === -1 ? 'Neu' : FN[b]),
+    h('div', { class: 'sub' }, (b === -1 ? 'noch nicht angefasst' : FLAB[b]) + ' · ' + cs.length + (cs.length === 1 ? ' Karte' : ' Karten')));
+  if (!cs.length) r.append(h('p', { class: 'sub' }, 'Dieses Fach ist leer.'));
+  else r.append(h('button', { class: 'btn main wide', onclick: () => { build({ box: b }); view = 'ueben'; kb = null; render(); } }, 'Dieses Fach üben'));
+  cs.forEach(c => r.append(h('button', { class: 'vrow', onclick: () => say(c.pt) },
+    h('span', { class: 'vp' }, c.pt, h('br'), h('span', { class: 'vd2' }, c.de)),
+    h('span', { class: 'vd', style: 'flex:none;text-align:right;font-size:13px' },
+      b === -1 ? 'Lektion ' + c.l : isDue(c) ? 'fällig' : 'wieder ' + when(st.p[c.id].d)))));
   return r;
 }
 
@@ -285,19 +319,99 @@ function blk(b) {
       b.b.forEach(x => d.append(blk(x))); return d;
     }
     case 'box': return h('div', { class: 'quote' }, b.b.map(blk));
-    case 'aufg': {
-      const d = h('details', { class: 'aufg' }, h('summary', {}, 'Aufgabe ' + b.nr + ' · ', rich(b.x), b.pt ? ' (' + b.pt + ' P.)' : ''));
-      b.b.forEach(x => d.append(blk(x)));
-      if (b.l) {
-        const sol = h('div', { class: 'sol', hidden: '' }, rich(b.l));
-        const bt = h('button', { class: 'btn', onclick: () => { sol.hidden = !sol.hidden; bt.textContent = sol.hidden ? 'Lösung zeigen' : 'Lösung verbergen'; } }, 'Lösung zeigen');
-        d.append(bt, sol);
-      }
-      return d;
-    }
+    case 'aufg': return aufg(b);
   }
   return h('span');
 }
+/* ---------- Aufgaben zum Ausfüllen ---------- */
+function solArr(l, ol) {
+  if (!l || !ol || ol.l === '1' || /Freie Antwort/i.test(l)) return null;
+  const re = /(?:^|\n|\s·\s)([a-zA-Z])\)\s([\s\S]*?)(?=(?:\n|\s·\s)[a-zA-Z]\)\s|$)/g; let m; const out = [];
+  while ((m = re.exec(l))) out.push(m[2].trim());
+  return out.length === ol.i.length ? out : null;
+}
+function judge(t, ans) {
+  if (!t.trim()) return 'falsch';
+  const alts = [ans].concat(ans.split('/'));
+  if (alts.some(a => norm(a) === norm(t))) return 'ok';
+  if (alts.some(a => plain(a) === plain(t))) return 'akzent';
+  return 'falsch';
+}
+function ex(b, ol, sols) {
+  const pre = curId + '|' + b.nr + '|', wrap = h('div', { class: 'ex' }), outs = [], inps = [];
+  const show = k => {
+    const a = st.ans[pre + k], o = outs[k]; o.replaceChildren();
+    if (!a || !a.r) return;
+    if (a.r === 'ok') o.append(h('span', { class: 'okk' }, a.m ? '✓ als richtig gewertet' : '✓ richtig'));
+    else {
+      o.append(h('span', { class: a.r === 'akzent' ? 'akk' : 'bdd' }, (a.r === 'akzent' ? '≈ Fast, Akzente prüfen: ' : '✗ Lösung: ') + sols[k]));
+      if (a.r === 'falsch') o.append(h('button', { class: 'mini', onclick: () => { a.r = 'ok'; a.m = 1; save(); show(k); } }, 'Als richtig werten'));
+    }
+  };
+  ol.i.forEach((it, k) => {
+    const a = st.ans[pre + k] || {};
+    const inp = h('input', { type: 'text', class: 'ai', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false',
+      'aria-label': 'Antwort ' + lab(ol.l, k), value: a.v || '' });
+    const out = h('div', { class: 'ao' }); outs.push(out); inps.push(inp);
+    inp.addEventListener('input', () => { st.ans[pre + k] = { v: inp.value }; out.replaceChildren(); save(); });
+    wrap.append(h('div', { class: 'ei' }, h('div', { class: 'lr' }, h('span', { class: 'lb' }, lab(ol.l, k)), h('span', {}, rich(it))), inp, out));
+    show(k);
+  });
+  wrap.append(h('div', { class: 'row' },
+    h('button', { class: 'btn main', onclick: () => { inps.forEach((inp, k) => { st.ans[pre + k] = { v: inp.value, r: judge(inp.value, sols[k]) }; show(k); }); save(); } }, 'Prüfen'),
+    h('button', { class: 'btn', onclick: () => { inps.forEach((inp, k) => { inp.value = ''; delete st.ans[pre + k]; outs[k].replaceChildren(); }); save(); } }, 'Leeren')));
+  return wrap;
+}
+function aufg(b) {
+  const key = curId + '|' + b.nr;
+  const d = h('details', { class: 'aufg' }, h('summary', {}, 'Aufgabe ' + b.nr + ' · ', rich(b.x), b.pt ? ' (' + b.pt + ' P.)' : ''));
+  if (aufOpen[key]) d.open = true;
+  d.addEventListener('toggle', () => { aufOpen[key] = d.open; });
+  const ol = b.b.find(x => x.t === 'ol'), sols = solArr(b.l, ol);
+  b.b.forEach(x => d.append(x === ol && sols ? ex(b, ol, sols) : blk(x)));
+  if (!sols && ol) d.append(h('p', { class: 'sub' }, 'Freie Aufgabe: schreib auf Papier oder im Kopf und vergleiche mit der Lösung.'));
+  if (b.l) {
+    const sol = h('div', { class: 'sol', hidden: '' }, rich(b.l));
+    const bt = h('button', { class: 'btn', onclick: () => { sol.hidden = !sol.hidden; bt.textContent = sol.hidden ? 'Lösung zeigen' : 'Lösung verbergen'; } }, 'Lösung zeigen');
+    d.append(bt, sol);
+  }
+  return d;
+}
+function eachAufg(x, fn) {
+  x.g.forEach(([g, bl]) => { if (g === 'Aufgaben') bl.filter(b => b.t === 'aufg').forEach(b => { const ol = b.b.find(y => y.t === 'ol'); fn(b, ol, solArr(b.l, ol)); }); });
+}
+function scoreOf(x) {
+  let got = 0, max = 0, freeMax = 0, free = 0;
+  eachAufg(x, (b, ol, sols) => {
+    if (!sols) { free++; freeMax += b.pt || 0; return; }
+    max += b.pt || 0; let sc = 0;
+    ol.i.forEach((_, k) => { const a = st.ans[x.nr + '|' + b.nr + '|' + k] || {}; sc += a.r === 'ok' ? 1 : a.r === 'akzent' ? .5 : 0; });
+    got += (b.pt || 0) * sc / ol.i.length;
+  });
+  return { got, max, free, freeMax };
+}
+function scoreCard(x) {
+  const c = h('div', { class: 'res', style: 'margin-top:16px' }), s = scoreOf(x);
+  c.append(h('b', {}, 'Auswertung'));
+  if (scoreShown[x.nr]) {
+    c.append(h('div', { class: 'ans' }, (Math.round(s.got * 10) / 10) + ' von ' + s.max + ' Punkten'));
+    c.append(h('div', { class: 'note' }, 'Gezählt sind alle Aufgaben mit prüfbaren Antworten (Akzentfehler zählen halb).'
+      + (s.free ? ' Dazu kommen bis zu ' + s.freeMax + ' Punkte aus ' + s.free + ' freien Aufgaben, die du selbst nach dem Lösungsschlüssel bewertest.' : '')));
+    if (x.ausw) c.append(h('div', { class: 'note', style: 'white-space:pre-line' }, x.ausw));
+  } else c.append(h('div', { class: 'note' }, 'Fülle die Aufgaben aus und lass dann alles prüfen.'));
+  c.append(h('div', { class: 'row' },
+    h('button', { class: 'btn main', onclick: () => {
+      eachAufg(x, (b, ol, sols) => { if (!sols) return; ol.i.forEach((_, k) => {
+        const key = x.nr + '|' + b.nr + '|' + k, a = st.ans[key] || {};
+        if (!a.m) st.ans[key] = { v: a.v || '', r: judge(a.v || '', sols[k]) }; }); });
+      save(); scoreShown[x.nr] = true; render(); } }, 'Alles prüfen'),
+    h('button', { class: 'btn', onclick: () => {
+      if (!confirm('Alle Antworten dieses Tests löschen?')) return;
+      Object.keys(st.ans).filter(k => k.startsWith(x.nr + '|')).forEach(k => delete st.ans[k]);
+      save(); scoreShown[x.nr] = false; render(); } }, 'Alles löschen')));
+  return c;
+}
+
 function buch() {
   const r = h('div');
   const opts = [['Einleitung']].concat(D.lektionen.map(x => [x.test ? x.nr + ' – ' + x.titel : 'Lektion ' + x.nr + ' – ' + x.titel]));
@@ -305,13 +419,13 @@ function buch() {
     opts.map((o, i) => h('option', { value: i }, o[0])));
   sel.value = bi; r.append(sel);
   if (bi === 0) { D.einleitung.forEach(b => r.append(blk(b))); return r; }
-  const x = D.lektionen[bi - 1];
+  const x = D.lektionen[bi - 1]; curId = x.nr;
   if (x.ziel) r.append(h('p', { class: 'p' }, rich(x.ziel)));
   const names = x.g.map(g => g[0]);
   if (!names.includes(bg)) bg = names[0];
   r.append(seg(names.map(n => [n, n]), bg, k => { bg = k; render(); }, true));
   x.g.find(g => g[0] === bg)[1].forEach(b => r.append(blk(b)));
-  if (bg === 'Aufgaben' && x.ausw) r.append(h('details', { class: 'aufg' }, h('summary', {}, 'Auswertung'), h('div', { class: 'sol' }, x.ausw)));
+  if (bg === 'Aufgaben' && x.test) r.append(scoreCard(x));
   return r;
 }
 
@@ -368,8 +482,14 @@ function render() {
   document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.v === view));
 }
 document.querySelectorAll('#tabs button').forEach(b => b.addEventListener('click', () => {
+  if (view === b.dataset.v) kb = null;
   view = b.dataset.v; vinfo = false; render(); $('#app').scrollTop = 0;
 }));
-if ('speechSynthesis' in window) speechSynthesis.getVoices();
+// Seite selbst nicht wegziehen lassen (Leiste bleibt stehen), außer in scrollbaren Bereichen
+document.addEventListener('touchmove', e => {
+  const a = $('#app');
+  if (e.target.closest && e.target.closest('.sc,.tw,.chips,input,select')) return;
+  if (!a.contains(e.target) || a.scrollHeight <= a.clientHeight + 1) e.preventDefault();
+}, { passive: false });
 build(); render();
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
